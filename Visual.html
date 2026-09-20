@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio-Reactive Sphere & Ambient Network</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineSegmentsGeometry.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineMaterial.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/lines/LineSegments2.js"></script>
+
+    <style>
+        body { 
+            margin: 0; 
+            background: radial-gradient(circle at center, #f8f8f8 0%, #e0e0e0 100%);
+            overflow: hidden; 
+            cursor: none; 
+        }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+
+    <script>
+        // --- 1. KEYBOARD & FULLSCREEN CONTROLS ---
+        const keys = { ArrowUp: false, ArrowDown: false, ArrowLeft: false, ArrowRight: false };
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'f' || e.key === 'F') {
+                if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+                else if (document.exitFullscreen) document.exitFullscreen();
+            }
+            if (keys.hasOwnProperty(e.key)) { keys[e.key] = true; e.preventDefault(); }
+        });
+        window.addEventListener('keyup', (e) => {
+            if (keys.hasOwnProperty(e.key)) { keys[e.key] = false; e.preventDefault(); }
+        });
+
+        // --- 2. WEBSOCKET SETUP ---
+        let scData = { tension: 0.0, motion: 0.0, mode: 0.0, amp: 0.0 };
+        const socket = new WebSocket('ws://localhost:8080');
+        socket.onmessage = (e) => {
+            const data = e.data.split(',');
+            scData.tension = parseFloat(data[0]) || 0;
+            scData.motion = parseFloat(data[1]) || 0;
+            scData.mode = parseFloat(data[2]) || 0; 
+            scData.amp = parseFloat(data[3]) || 0;
+        };
+
+        // --- 3. THREE.JS SCENE SETUP ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0xe0e0e0, 0.002);
+        const nebulaGroup = new THREE.Group();
+        scene.add(nebulaGroup);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 1, 2000);
+        camera.position.set(0, 0, 400);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setPixelRatio(window.devicePixelRatio); 
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 0.5;
+
+        // --- 4. GEOMETRY LOGIC (Sphere + Ambient) ---
+        const PARTICLE_COUNT = 2000; 
+        const MAX_CONNECTIONS = 120; 
+        const BASE_DISTANCE = 25; 
+        const SPHERE_RADIUS = 130; 
+
+        const particlesData = [];
+        const positions = new Float32Array(PARTICLE_COUNT * 3);
+        const particleGeometry = new THREE.BufferGeometry();
+        
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            let x, y, z;
+            
+            // Allocate 70% to the sphere surface, 30% to the outside space
+            if (i < PARTICLE_COUNT * 0.7) {
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos((Math.random() * 2) - 1);
+                x = SPHERE_RADIUS * Math.sin(phi) * Math.cos(theta);
+                y = SPHERE_RADIUS * Math.sin(phi) * Math.sin(theta);
+                z = SPHERE_RADIUS * Math.cos(phi);
+            } else {
+                // Random points in a larger bounding box outside the sphere
+                x = (Math.random() - 0.5) * 600;
+                y = (Math.random() - 0.5) * 600;
+                z = (Math.random() - 0.5) * 600;
+            }
+
+            positions[i * 3] = x;
+            positions[i * 3 + 1] = y;
+            positions[i * 3 + 2] = z;
+
+            particlesData.push({
+                velocity: new THREE.Vector3(-1 + Math.random() * 2, -1 + Math.random() * 2, -1 + Math.random() * 2).multiplyScalar(0.05),
+                numConnections: 0,
+                basePos: new THREE.Vector3(x, y, z),
+                phase: Math.random() * Math.PI * 2
+            });
+        }
+
+        particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        
+        const canvas = document.createElement('canvas');
+        canvas.width = 32; canvas.height = 32;
+        const context = canvas.getContext('2d');
+        context.beginPath(); context.arc(16, 16, 14, 0, Math.PI * 2);
+        context.fillStyle = '#000000'; context.fill();
+        const circleTexture = new THREE.CanvasTexture(canvas);
+
+        const particleMaterial = new THREE.PointsMaterial({
+            color: 0x111111,
+            size: 3.5,
+            map: circleTexture,
+            transparent: true,
+            opacity: 0.9,
+            alphaTest: 0.5,
+            sizeAttenuation: true
+        });
+
+        const particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+        nebulaGroup.add(particleSystem);
+
+        const maxLinesCount = PARTICLE_COUNT * MAX_CONNECTIONS;
+        const linePositions = new Float32Array(maxLinesCount * 6);
+        const lineGeometry = new THREE.LineSegmentsGeometry();
+        
+        const lineMaterial = new THREE.LineMaterial({
+            color: 0x000000,
+            linewidth: 1.2,
+            resolution: new THREE.Vector2(window.innerWidth, window.innerHeight),
+            transparent: true,
+            opacity: 0.2, 
+            depthWrite: false
+        });
+
+        const linesMesh = new THREE.LineSegments2(lineGeometry, lineMaterial);
+        nebulaGroup.add(linesMesh);
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            lineMaterial.resolution.set(window.innerWidth, window.innerHeight);
+        });
+
+        // --- 5. ANIMATION LOOP ---
+        let smoothedAmp = 0, smoothedTension = 0, smoothedMotion = 0, smoothedMode = 0, time = 0;
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (keys.ArrowUp) nebulaGroup.position.y += 2.0;
+            if (keys.ArrowDown) nebulaGroup.position.y -= 2.0;
+            if (keys.ArrowLeft) nebulaGroup.position.x -= 2.0;
+            if (keys.ArrowRight) nebulaGroup.position.x += 2.0;
+
+            scData.amp *= 0.94; 
+            smoothedAmp += (scData.amp - smoothedAmp) * 0.15;
+            smoothedTension += (scData.tension - smoothedTension) * 0.08;
+            smoothedMotion += (scData.motion - smoothedMotion) * 0.08;
+            smoothedMode += (scData.mode - smoothedMode) * 0.1;
+
+            time += 0.0001 + (smoothedMotion * 0.0005);
+
+            let lineIndex = 0;
+            let numConnected = 0;
+            const currentPositions = particleGeometry.attributes.position.array;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) particlesData[i].numConnections = 0;
+
+            const dynamicConnectDistance = BASE_DISTANCE + (smoothedMode * 30) + (smoothedAmp * 20);
+            const connectDistanceSq = dynamicConnectDistance * dynamicConnectDistance;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const particleData = particlesData[i];
+                
+                // Audio-reactive jitter
+                const noiseX = Math.sin(time + particleData.phase) * 0.5;
+                const noiseY = Math.cos(time + particleData.phase) * 0.5;
+                const noiseZ = Math.sin(time * 0.5 + particleData.phase) * 0.5;
+
+                const currentPos = new THREE.Vector3(
+                    currentPositions[i * 3],
+                    currentPositions[i * 3 + 1],
+                    currentPositions[i * 3 + 2]
+                );
+
+                // Pull back to base coordinates (tension controls how rigid the structure is)
+                const recoveryStrength = 0.02 + (smoothedTension * 0.1);
+                const dirToBase = particleData.basePos.clone().sub(currentPos).multiplyScalar(recoveryStrength);
+
+                currentPos.add(particleData.velocity.clone().multiplyScalar(1 + smoothedMotion * 10));
+                currentPos.add(new THREE.Vector3(noiseX, noiseY, noiseZ).multiplyScalar(0.2 + smoothedAmp * 2));
+                currentPos.add(dirToBase);
+
+                currentPositions[i * 3] = currentPos.x;
+                currentPositions[i * 3 + 1] = currentPos.y;
+                currentPositions[i * 3 + 2] = currentPos.z;
+
+                // Connection Logic
+                for (let j = i + 1; j < PARTICLE_COUNT; j++) {
+                    const particleDataB = particlesData[j];
+                    if (particleData.numConnections >= MAX_CONNECTIONS || particleDataB.numConnections >= MAX_CONNECTIONS) continue;
+
+                    const dx = currentPositions[i * 3] - currentPositions[j * 3];
+                    const dy = currentPositions[i * 3 + 1] - currentPositions[j * 3 + 1];
+                    const dz = currentPositions[i * 3 + 2] - currentPositions[j * 3 + 2];
+                    const distSq = dx * dx + dy * dy + dz * dz;
+
+                    if (distSq < connectDistanceSq) {
+                        particleData.numConnections++;
+                        particleDataB.numConnections++;
+
+                        linePositions[lineIndex++] = currentPositions[i * 3];
+                        linePositions[lineIndex++] = currentPositions[i * 3 + 1];
+                        linePositions[lineIndex++] = currentPositions[i * 3 + 2];
+                        linePositions[lineIndex++] = currentPositions[j * 3];
+                        linePositions[lineIndex++] = currentPositions[j * 3 + 1];
+                        linePositions[lineIndex++] = currentPositions[j * 3 + 2];
+                        numConnected++;
+                    }
+                }
+            }
+
+            particleGeometry.attributes.position.needsUpdate = true;
+            
+            if (numConnected > 0) {
+                linesMesh.geometry.setPositions(linePositions.subarray(0, numConnected * 6));
+                linesMesh.visible = true;
+            } else {
+                linesMesh.visible = false;
+            }
+
+            lineMaterial.opacity = 0.15 + (smoothedAmp * 0.4);
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
